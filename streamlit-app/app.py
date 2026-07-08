@@ -419,13 +419,16 @@ def pick_stock(label, key):
                         format_func=lambda s: f"{s} · {name_of(s)}")
 
 
-# ----------------------------------------------------------------- tabs
-tabs = st.tabs(["1 · Price", "2 · Peers", "3 · Hist. Val", "4 · Technical",
-                "5 · vs Sector/Mkt", "6 · News", "7 · Sector", "★ Screeners", "⚙ Diagnostics"])
+# ----------------------------------------------------------------- section nav
+SECTIONS = ["1 · Price", "2 · Peers", "3 · Hist. Val", "4 · Technical",
+            "5 · vs Sector/Mkt", "6 · News", "7 · Sector", "★ Screeners", "⚙ Diagnostics"]
+section = st.radio("Section", SECTIONS, horizontal=True, key="nav",
+                   label_visibility="collapsed")
+st.divider()
 
 
 # ============================================================ 1 · PRICE FILTER
-with tabs[0]:
+if section == "1 · Price":
     st.subheader("Section 1 · Price Filter")
     st.caption("Daily returns, 52-week position and moving-average distance load instantly from quotes. "
                f"Weekly & YTD returns (and YTD vs {ETF}/SPY) need one history call per name — load them below.")
@@ -510,7 +513,7 @@ with tabs[0]:
 
 
 # ============================================================ 2 · PEERS
-with tabs[1]:
+elif section == "2 · Peers":
     st.subheader("Section 2 · Peer Comparison")
     st.caption("Valuation vs peers = same industry (FMP classification) + up to 10 closest market caps.")
     t = pick_stock("Stock", "peer_pick")
@@ -576,7 +579,7 @@ with tabs[1]:
 
 
 # ============================================================ 3 · HISTORICAL VALUATION
-with tabs[2]:
+elif section == "3 · Hist. Val":
     st.subheader("Section 3 · Historical Valuation")
     st.caption("Where each valuation metric sits today (TTM) versus its own 5-year high, low and average.")
     t = pick_stock("Stock", "hist_pick")
@@ -627,7 +630,7 @@ with tabs[2]:
 
 
 # ============================================================ 4 · TECHNICAL
-with tabs[3]:
+elif section == "4 · Technical":
     st.subheader("Section 4 · Technical Analysis")
     c1, c2 = st.columns([3, 1])
     t = c1.selectbox("Stock", sorted(LIVE), key="tech_pick",
@@ -761,7 +764,7 @@ with tabs[3]:
 
 
 # ============================================================ 5 · VS SECTOR / MARKET
-with tabs[4]:
+elif section == "5 · vs Sector/Mkt":
     st.subheader("Section 5 · Stock vs Sector ETF & Market")
     st.caption(f"Correlation and price-ratio analysis vs {ETF} (sector benchmark) and SPY (market). "
                "The charts use whichever benchmark the stock tracks more closely."
@@ -844,7 +847,7 @@ with tabs[4]:
 
 
 # ============================================================ 6 · NEWS
-with tabs[5]:
+elif section == "6 · News":
     st.subheader("Section 6 · News Monitor")
     t = st.selectbox("Stock news", ["— market only —"] + sorted(LIVE), key="news_pick",
                      format_func=lambda s: s if s.startswith("—") else f"{s} · {name_of(s)}")
@@ -894,7 +897,7 @@ with tabs[5]:
 
 
 # ============================================================ 7 · SECTOR
-with tabs[6]:
+elif section == "7 · Sector":
     st.subheader("Section 7 · Sector Performance")
     top6 = top_by_cap(6)
     complex_map = [(ETF, f"{SECTOR} ({ETF})"), ("SPY", "S&P 500")] + [(s, s) for s in top6]
@@ -967,7 +970,7 @@ with tabs[6]:
 
 
 # ============================================================ ★ SCREENERS
-with tabs[7]:
+elif section == "★ Screeners":
     st.subheader("Screeners")
     st.caption("Five systematic screens over the live universe, each listing its top 10. "
                "Educational screens, not investment advice.")
@@ -1239,7 +1242,7 @@ with tabs[7]:
 
 
 # ============================================================ ⚙ DIAGNOSTICS
-with tabs[8]:
+elif section == "⚙ Diagnostics":
     st.subheader("Endpoint diagnostics")
     st.caption("Probes each FMP endpoint the app depends on — useful when a section is blank "
                "(plan limits and rate limits show up here explicitly).")
