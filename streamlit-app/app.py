@@ -124,6 +124,19 @@ def load_universe(sector: str):
     } for r in rows])
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_all_stocks():
+    """All active US common stocks across every sector (for cross-sector pair correlation)."""
+    rows = fmp_get("company-screener", {"isActivelyTrading": "true", "isEtf": "false",
+                                        "isFund": "false", "limit": 10000})
+    rows = [r for r in (rows or []) if r.get("symbol") and (r.get("price") or 0) > 0]
+    rows.sort(key=lambda r: r.get("marketCap") or 0, reverse=True)
+    return pd.DataFrame([{
+        "symbol": r["symbol"], "name": r.get("companyName", ""),
+        "sector": r.get("sector") or "", "marketCap": r.get("marketCap") or 0,
+    } for r in rows])
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_quotes(symbols: tuple):
     """Batch quotes with single-symbol fallback. Returns (dict, missing-list)."""
@@ -159,6 +172,16 @@ def get_quotes(symbols: tuple):
 def hist_light(symbol: str, from_date: str):
     """EOD price history (light), newest first: [{date, price, volume}, ...]."""
     d = fmp_get("historical-price-eod/light", {"symbol": symbol, "from": from_date})
+    if isinstance(d, dict):
+        d = d.get("historical", [])
+    return d or []
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def hist_range(symbol: str, from_date: str, to_date: str):
+    """EOD price history (light) between two dates, newest first."""
+    d = fmp_get("historical-price-eod/light",
+                {"symbol": symbol, "from": from_date, "to": to_date})
     if isinstance(d, dict):
         d = d.get("historical", [])
     return d or []
@@ -316,6 +339,111 @@ def daily_returns(prices):
 UP, DOWN, FLAT = "🟢", "🔴", "⚪"
 
 
+def run_pair_analysis(A_SYM, B_SYM, start_d, end_d, roll_w):
+    """Pair-correlation analysis — shared by Section 8 and the first-layer cross-sector page."""
+    if A_SYM == B_SYM:
+        st.warning("Pick two different assets.")
+        return
+    if start_d >= end_d:
+        st.warning("Start date must be before end date.")
+        return
+    try:
+        HA = hist_range(A_SYM, start_d.isoformat(), end_d.isoformat())
+        HB = hist_range(B_SYM, start_d.isoformat(), end_d.isoformat())
+    except Exception as e:
+        st.error(f"History load failed: {e}")
+        HA, HB = [], []
+    PA = {r["date"]: r["price"] for r in HA if r.get("price")}
+    PB = {r["date"]: r["price"] for r in HB if r.get("price")}
+    common = sorted(set(PA) & set(PB))
+    if len(common) < max(roll_w + 5, 20):
+        st.warning(f"Only {len(common)} overlapping trading days in this window — "
+                   "not enough for a reliable read. Widen the dates or check the tickers "
+                   f"(A returned {len(PA)} days, B returned {len(PB)} days).")
+        return
+    pa = np.array([PA[dd] for dd in common], float)
+    pb = np.array([PB[dd] for dd in common], float)
+    ra = pa[1:] / pa[:-1] - 1
+    rb = pb[1:] / pb[:-1] - 1
+    c = corr(ra * 100, rb * 100)
+    var_b = float(np.var(rb))
+    beta = float(np.cov(ra, rb)[0, 1] / var_b) if var_b > 0 else None
+    alpha_ann = (float(np.mean(ra)) - beta * float(np.mean(rb))) * 252 * 100 if beta is not None else None
+    cum_a = (pa[-1] / pa[0] - 1) * 100
+    cum_b = (pb[-1] / pb[0] - 1) * 100
+    vol_a = float(np.std(ra) * np.sqrt(252) * 100)
+    vol_b = float(np.std(rb) * np.sqrt(252) * 100)
+    ratio = pa / pb
+
+    k = st.columns(6)
+    k[0].metric("Daily-return correlation", "–" if c is None else f"{c:.2f}")
+    k[1].metric(f"Beta ({A_SYM} vs {B_SYM})", "–" if beta is None else f"{beta:.2f}")
+    k[2].metric("Alpha (ann.)", "–" if alpha_ann is None else f"{alpha_ann:+.1f}%")
+    k[3].metric(f"{A_SYM} return / vol", f"{cum_a:+.1f}%", f"vol {vol_a:.0f}%",
+                delta_color="off")
+    k[4].metric(f"{B_SYM} return / vol", f"{cum_b:+.1f}%", f"vol {vol_b:.0f}%",
+                delta_color="off")
+    k[5].metric("Overlapping days", len(common))
+
+    cc1, cc2 = st.columns(2)
+    f1 = go.Figure()
+    f1.add_trace(go.Scatter(x=common, y=pa / pa[0] * 100, name=A_SYM,
+                            line=dict(color="#0b6b53", width=1.5)))
+    f1.add_trace(go.Scatter(x=common, y=pb / pb[0] * 100, name=B_SYM,
+                            line=dict(color="#0e7490", width=1.5)))
+    f1.update_layout(height=320, title="Performance, indexed to 100 at window start",
+                     margin=dict(l=10, r=10, t=35, b=10),
+                     legend=dict(orientation="h", y=1.08))
+    cc1.plotly_chart(f1, use_container_width=True)
+
+    f2 = go.Figure(go.Scatter(x=rb * 100, y=ra * 100, mode="markers",
+                              marker=dict(size=4, color="#0e7490", opacity=.5),
+                              name="daily returns"))
+    if beta is not None:
+        xs = np.linspace(float(np.min(rb)) * 100, float(np.max(rb)) * 100, 20)
+        a0 = (float(np.mean(ra)) - beta * float(np.mean(rb))) * 100
+        f2.add_trace(go.Scatter(x=xs, y=beta * xs + a0, mode="lines",
+                                line=dict(color="#c0392b", width=1.5),
+                                name=f"OLS: β={beta:.2f}"))
+    f2.update_layout(height=320, title=f"Daily-return scatter: {A_SYM} vs {B_SYM}",
+                     xaxis_title=f"{B_SYM} daily %", yaxis_title=f"{A_SYM} daily %",
+                     margin=dict(l=10, r=10, t=35, b=10),
+                     legend=dict(orientation="h", y=1.08))
+    cc2.plotly_chart(f2, use_container_width=True)
+
+    cc3, cc4 = st.columns(2)
+    rc = pd.Series(ra).rolling(roll_w).corr(pd.Series(rb))
+    f3 = go.Figure(go.Scatter(x=common[1:], y=rc, line=dict(color="#9333ea", width=1.4)))
+    f3.add_hline(y=0, line=dict(color="#94a3b8", dash="dot"))
+    if c is not None:
+        f3.add_hline(y=c, line=dict(color="#0b6b53", dash="dash"),
+                     annotation_text=f"full-window {c:.2f}")
+    f3.update_layout(height=300, title=f"Rolling {roll_w}-day correlation",
+                     yaxis=dict(range=[-1, 1]),
+                     margin=dict(l=10, r=10, t=35, b=10))
+    cc3.plotly_chart(f3, use_container_width=True)
+
+    r_mean, r_std = float(np.mean(ratio)), float(np.std(ratio))
+    f4 = go.Figure()
+    f4.add_trace(go.Scatter(x=common, y=ratio, name="ratio",
+                            line=dict(color="#0e7490", width=1.4)))
+    f4.add_hline(y=r_mean, line=dict(color="#94a3b8", dash="dash"),
+                 annotation_text="mean")
+    f4.add_hline(y=r_mean + 2 * r_std, line=dict(color="rgba(192,57,43,.5)", dash="dot"),
+                 annotation_text="+2σ")
+    f4.add_hline(y=r_mean - 2 * r_std, line=dict(color="rgba(19,122,75,.5)", dash="dot"),
+                 annotation_text="−2σ")
+    f4.update_layout(height=300, title=f"Price ratio {A_SYM} / {B_SYM} "
+                     f"(now {ratio[-1]:.3f}, z-score "
+                     f"{((ratio[-1]-r_mean)/r_std if r_std else 0):+.1f})",
+                     margin=dict(l=10, r=10, t=35, b=10))
+    cc4.plotly_chart(f4, use_container_width=True)
+    st.caption("Correlation is on daily % returns (Pearson). Beta/alpha from OLS of A's "
+               "daily returns on B's; alpha annualized ×252. The ratio z-score flags "
+               "pair-trade-style stretch vs the window mean. Educational analysis, "
+               "not investment advice.")
+
+
 # ----------------------------------------------------------------- sector picker
 if "sector" not in st.session_state:
     st.session_state.sector = None
@@ -343,6 +471,55 @@ if st.session_state.sector is None:
                          key=f"pick_{etf}", use_container_width=True):
                 st.session_state.sector = name
                 st.rerun()
+    st.divider()
+    if st.button("🔗 **Cross-sector Pair Correlation** — compare any two US stocks or ETFs "
+                 "across sectors, no sector universe needed", use_container_width=True):
+        st.session_state.sector = "__PAIR__"
+        st.rerun()
+    st.stop()
+
+# ----------------------------------------------------------------- cross-sector pair page
+if st.session_state.sector == "__PAIR__":
+    hl, hr = st.columns([6, 1.6])
+    hl.title("🔗 Pair Correlation — all sectors")
+    if hr.button("⟲ Back to sector picker"):
+        st.session_state.sector = None
+        st.rerun()
+    try:
+        ALL = load_all_stocks()
+    except Exception as e:
+        st.error(f"Could not load the all-sector stock list: {e}")
+        st.stop()
+    ETF_NAMES = dict(SPDRS)
+    ETF_NAMES["SPY"] = "S&P 500"
+    etf_opts = ["SPY"] + [s for s, _ in SPDRS]
+    names = dict(zip(ALL["symbol"], ALL["name"]))
+    sec_map = dict(zip(ALL["symbol"], ALL["sector"]))
+    opts = etf_opts + ALL["symbol"].tolist()
+    st.caption(f"{len(ALL):,} active US stocks across all sectors (sorted by market cap), plus the "
+               "11 sector SPDRs and SPY — the dropdowns are searchable. Type any other FMP ticker "
+               "in the override boxes.")
+
+    def _pfmt_all(s):
+        if s in ETF_NAMES:
+            return f"{s} · {ETF_NAMES[s]} (ETF)"
+        return f"{s} · {names.get(s, s)} · {sec_map.get(s, '')}"
+
+    c1, c2 = st.columns(2)
+    a_sel = c1.selectbox("Asset A", opts, index=0, key="xpair_a", format_func=_pfmt_all)
+    b_sel = c2.selectbox("Asset B", opts, index=1, key="xpair_b", format_func=_pfmt_all)
+    a_txt = c1.text_input("…or type any ticker for A (overrides)", "", key="xpair_a_txt")
+    b_txt = c2.text_input("…or type any ticker for B (overrides)", "", key="xpair_b_txt")
+    d1, d2, d3 = st.columns(3)
+    start_d = d1.date_input("Start date", value=(datetime.now() - timedelta(days=365)).date(),
+                            max_value=datetime.now().date(), key="xpair_from")
+    end_d = d2.date_input("End date", value=datetime.now().date(),
+                          max_value=datetime.now().date(), key="xpair_to")
+    roll_w = d3.selectbox("Rolling-correlation window (days)", [20, 30, 60, 90], index=1,
+                          key="xpair_roll")
+    if st.button("Analyze pair", type="primary", key="xpair_go"):
+        run_pair_analysis((a_txt.strip().upper() or a_sel), (b_txt.strip().upper() or b_sel),
+                          start_d, end_d, roll_w)
     st.stop()
 
 SECTOR = st.session_state.sector
@@ -421,7 +598,8 @@ def pick_stock(label, key):
 
 # ----------------------------------------------------------------- section nav
 SECTIONS = ["1 · Price", "2 · Peers", "3 · Hist. Val", "4 · Technical",
-            "5 · vs Sector/Mkt", "6 · News", "7 · Sector", "★ Screeners", "⚙ Diagnostics"]
+            "5 · vs Sector/Mkt", "6 · News", "7 · Sector", "8 · Pair Corr",
+            "★ Screeners", "⚙ Diagnostics"]
 section = st.radio("Section", SECTIONS, horizontal=True, key="nav",
                    label_visibility="collapsed")
 st.divider()
@@ -967,6 +1145,39 @@ elif section == "7 · Sector":
 
         bars(complex_map, f"{SECTOR} complex")
         bars(SPDRS, "S&P 500 sectors")
+
+
+# ============================================================ 8 · PAIR CORRELATION
+elif section == "8 · Pair Corr":
+    st.subheader("Section 8 · Pair Correlation")
+    st.caption("Correlation analysis between any two assets — stocks from this universe, the 11 sector "
+               "SPDRs or SPY — over a window you choose. Or type any tickers FMP knows (indices, "
+               "other ETFs, foreign listings).")
+    ETF_NAMES = dict(SPDRS)
+    ETF_NAMES["SPY"] = "S&P 500"
+    etf_opts = list(dict.fromkeys([ETF, "SPY"] + [s for s, _ in SPDRS]))
+    opts = etf_opts + sorted(LIVE)
+
+    def _pfmt(s):
+        return f"{s} · {ETF_NAMES[s]} (ETF)" if s in ETF_NAMES else f"{s} · {name_of(s)}"
+
+    c1, c2 = st.columns(2)
+    a_sel = c1.selectbox("Asset A", opts, index=0, key="pair_a", format_func=_pfmt)
+    b_sel = c2.selectbox("Asset B", opts, index=1, key="pair_b", format_func=_pfmt)
+    a_txt = c1.text_input("…or type any ticker for A (overrides)", "", key="pair_a_txt")
+    b_txt = c2.text_input("…or type any ticker for B (overrides)", "", key="pair_b_txt")
+    A_SYM = (a_txt.strip().upper() or a_sel)
+    B_SYM = (b_txt.strip().upper() or b_sel)
+
+    d1, d2, d3 = st.columns(3)
+    start_d = d1.date_input("Start date", value=(datetime.now() - timedelta(days=365)).date(),
+                            max_value=datetime.now().date(), key="pair_from")
+    end_d = d2.date_input("End date", value=datetime.now().date(),
+                          max_value=datetime.now().date(), key="pair_to")
+    roll_w = d3.selectbox("Rolling-correlation window (days)", [20, 30, 60, 90], index=1, key="pair_roll")
+
+    if st.button("Analyze pair", type="primary", key="pair_go"):
+        run_pair_analysis(A_SYM, B_SYM, start_d, end_d, roll_w)
 
 
 # ============================================================ ★ SCREENERS
